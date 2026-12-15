@@ -1,0 +1,86 @@
+<p align="center"><img src="assets/icon.png" width="96" alt=""></p>
+
+<h1 align="center">WOCKYFY</h1>
+
+<p align="center">
+Lightweight music player written in Rust.<br>
+No Spotify Premium required · No login required · No ads · Open source
+</p>
+
+<p align="center"><img src="docs/preview.png" alt="WOCKYFY preview"></p>
+
+## Features
+
+- Import any **public Spotify playlist or album** by pasting its link
+- Play **local music folders**
+- Liked Songs, shuffle, repeat, search
+- Blurred cover backdrop and a live sound visualiser
+- Runs on Linux and Windows, uses about 150 to 300 MB of RAM
+
+## Install
+
+Download the latest build from [Releases](../../releases), or build it yourself (see below).
+
+Spotify songs are played through [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+(plus ffmpeg), so install both and keep yt-dlp up to date. Local folders work without them.
+
+## Build and run
+
+    cargo build --release
+    ./target/release/wockyfy
+
+Needs `yt-dlp` (and ffmpeg) for Spotify songs. A copy in `<data dir>/wockyfy/bin/yt-dlp` (`yt-dlp.exe` on Windows)
+takes precedence over the one on PATH. Keep it up to date, because old versions
+get HTTP 403 from YouTube.
+
+CLI helpers:
+- `wockyfy import <spotify link | /local/folder> ...`: add playlists
+- `wockyfy cache`: download every Spotify song now
+- `wockyfy probe`: check that every song file decodes
+
+## How it works
+
+- `library.rs` reads a playlist from Spotify's public embed page
+  (`open.spotify.com/embed/playlist/<id>`, JSON in `__NEXT_DATA__`). Track covers
+  come from `open.spotify.com/oembed`. Local folders are read with lofty.
+  The library is saved as JSON in `dirs::data_dir()/wockyfy/library.json`.
+- `fetch.rs`: Spotify only streams full songs to Premium accounts, so each song
+  is looked up on YouTube Music by artist + title with yt-dlp and cached as m4a
+  in `dirs::cache_dir()/wockyfy/audio/<spotify track id>.m4a`.
+- `covers.rs` loads covers off the UI thread and makes the blurred backdrop and
+  the accent colour.
+- `viz.rs` copies the playing samples (Tap) into a ring buffer, then runs an
+  FFT into bands for the bar visualiser.
+- `app.rs` holds the player state and UI, and `ui.rs` the drawing helpers and icons.
+
+## Windows
+
+Builds and runs natively on Windows 10/11 (MSVC toolchain):
+
+    cargo build --release
+    target\release\wockyfy.exe
+
+What the port changed:
+- `fetch.rs`: runs `yt-dlp.exe` without a console window flashing up
+  (`CREATE_NO_WINDOW`). yt-dlp is looked up in `%APPDATA%\wockyfy\bin\`, then
+  next to `wockyfy.exe`, then on PATH. An `ffmpeg.exe` next to `wockyfy.exe` is
+  passed to yt-dlp with `--ffmpeg-location`; otherwise ffmpeg from PATH is used.
+- `main.rs`: no fontconfig on Windows. Segoe UI and Segoe UI Symbol are always
+  loaded as fallbacks; for other characters (CJK, Korean, Indic, ...) a list of
+  fonts that ship with Windows is checked glyph by glyph (`ttf-parser`), including
+  faces inside `.ttc` collections (stored as `path|index`).
+- `main.rs`: the exe is a GUI app (`windows_subsystem = "windows"`), so no
+  console opens with it. The CLI helpers (`import`, `cache`, `probe`) attach to
+  the terminal they're started from. In PowerShell, pipe them to keep the prompt
+  waiting for them: `.\wockyfy.exe cache | Out-Host`.
+- `library.rs` `local_folder()`: the import box and `wockyfy import` accept Windows
+  paths (`C:\Music`, `\\nas\music`, `"D:\My Songs"` as copied by Explorer's
+  "Copy as path"), as well as `~\Music`.
+- `build.rs` + `assets/icon.ico`: embeds the icon in `wockyfy.exe`.
+- Data: `%APPDATA%\wockyfy\library.json`; cache (songs, covers):
+  `%LOCALAPPDATA%\wockyfy\`.
+- If the build fails with linker error LNK1104 in a deeply nested folder, the
+  path is over Windows' 260-character limit: set `CARGO_TARGET_DIR` to a short
+  folder such as `C:\wockyfy-target`.
+
+Fonts: Inter (SIL Open Font License, `assets/Inter-LICENSE.txt`).
