@@ -1,4 +1,4 @@
-//! Library: Spotify public playlists (read from Spotify's public embed page, no
+//! Library: Spotify tracks, albums and playlists (read from Spotify's public embed page, no
 //! login) and local folders, saved to ~/.local/share/wockyfy/library.json.
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,8 @@ pub enum Kind {
     Spotify,
     Local,
     Liked,
+    Singles,
+    Custom,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -78,6 +80,17 @@ pub fn cache_dir() -> PathBuf {
     d
 }
 
+impl Playlist {
+    /// Copies the track metadata, leaving the original audio and cache key intact.
+    pub fn add_track(&mut self, track: &Track) -> bool {
+        if self.tracks.iter().any(|t| t.key == track.key) {
+            return false;
+        }
+        self.tracks.push(track.clone());
+        true
+    }
+}
+
 impl Library {
     pub fn path() -> PathBuf {
         data_dir().join("library.json")
@@ -111,12 +124,51 @@ impl Library {
             }
         }
     }
-    /// Add, or replace a playlist with the same id (re-import refreshes it).
-    pub fn upsert(&mut self, p: Playlist) {
-        if let Some(old) = self.playlists.iter_mut().find(|x| x.id == p.id) {
-            *old = p;
+    pub fn create_playlist(&mut self, name: &str) -> Result<usize, &'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Enter a playlist name");
+        }
+        if self.playlists.iter().any(|p| p.kind == Kind::Custom && p.name.to_lowercase() == name.to_lowercase()) {
+            return Err("You already have a playlist with that name");
+        }
+        let index = self.playlists.len();
+        self.playlists.push(Playlist {
+            id: format!("custom:{name}"),
+            name: name.into(),
+            owner: String::new(),
+            kind: Kind::Custom,
+            source: String::new(),
+            cover: None,
+            tracks: vec![],
+        });
+        Ok(index)
+    }
+
+    pub fn remote_tracks(&self) -> impl Iterator<Item = &Track> {
+        let mut seen = std::collections::HashSet::new();
+        self.playlists.iter().flat_map(|p| &p.tracks)
+            .filter(move |t| t.path.is_none() && seen.insert(&t.key))
+    }
+
+    /// Refresh imported collections, but accumulate individual track links.
+    pub fn upsert(&mut self, p: Playlist) -> usize {
+        if let Some(i) = self.playlists.iter().position(|old| old.id == p.id) {
+            if p.kind == Kind::Singles {
+                for t in p.tracks {
+                    if let Some(old) = self.playlists[i].tracks.iter_mut().find(|old| old.key == t.key) {
+                        *old = t;
+                    } else {
+                        self.playlists[i].tracks.push(t);
+                    }
+                }
+            } else {
+                self.playlists[i] = p;
+            }
+            i
         } else {
             self.playlists.push(p);
+            self.playlists.len() - 1
         }
     }
 }
@@ -133,23 +185,23 @@ fn http_get(url: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// "https://open.spotify.com/playlist/ID?si=.." / "spotify:playlist:ID" -> ("playlist", ID)
+/// Accept Spotify share links (including localized and embed URLs) and URIs.
 pub fn parse_spotify_link(link: &str) -> Option<(String, String)> {
-    for kind in ["playlist", "album"] {
-        for sep in ["/", ":"] {
-            let pat = format!("{kind}{sep}");
-            if let Some(i) = link.find(&pat) {
-                let id: String = link[i + pat.len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .collect();
-                if !id.is_empty() {
-                    return Some((kind.to_string(), id));
-                }
-            }
-        }
+    let link = link.trim().split(['?', '#']).next()?;
+    let (kind, id) = if let Some(uri) = link.strip_prefix("spotify:") {
+        let (prefix, id) = uri.rsplit_once(':')?;
+        (prefix.rsplit(':').next()?, id)
+    } else {
+        let url = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://")).unwrap_or(link);
+        let path = url.strip_prefix("open.spotify.com/")?.trim_end_matches('/');
+        let (prefix, id) = path.rsplit_once('/')?;
+        (prefix.rsplit('/').next()?, id)
+    };
+    if matches!(kind, "track" | "playlist" | "album") && !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        Some((kind.into(), id.into()))
+    } else {
+        None
     }
-    None
 }
 
 fn best_image(v: &serde_json::Value) -> Option<String> {
@@ -161,22 +213,53 @@ fn best_image(v: &serde_json::Value) -> Option<String> {
         .map(|(_, u)| u.to_string())
 }
 
-/// Read a public Spotify playlist or album. Track covers come from Spotify's
-/// oEmbed endpoint (fetched in parallel).
+/// Read a public Spotify track, playlist or album.
 pub fn import_spotify(link: &str) -> Result<Playlist, String> {
-    let (kind, id) = parse_spotify_link(link).ok_or("That isn't a Spotify playlist or album link")?;
+    let (kind, id) = parse_spotify_link(link).ok_or("Paste a Spotify track, playlist or album link, or a folder path")?;
     let html = http_get(&format!("https://open.spotify.com/embed/{kind}/{id}"))?;
-    let start_tag = "<script id=\"__NEXT_DATA__\" type=\"application/json\">";
-    let s = html.find(start_tag).ok_or("Couldn't read that playlist. Is it public?")? + start_tag.len();
+    parse_embed(&kind, &id, link, &html)
+}
+
+fn parse_embed(kind: &str, id: &str, link: &str, html: &str) -> Result<Playlist, String> {
+    let marker = html.find("id=\"__NEXT_DATA__\"").ok_or("Couldn't read that Spotify link. Is it public?")?;
+    let s = marker + html[marker..].find('>').ok_or("Unexpected page from Spotify")? + 1;
     let e = html[s..].find("</script>").ok_or("Unexpected page from Spotify")? + s;
     let root: serde_json::Value = serde_json::from_str(&html[s..e]).map_err(|e| e.to_string())?;
     let ent = &root["props"]["pageProps"]["state"]["data"]["entity"];
     if ent.is_null() {
-        return Err("Couldn't read that playlist. Is it public?".into());
+        return Err("Couldn't read that Spotify link. Is it public?".into());
     }
-    let name = ent["name"].as_str().or(ent["title"].as_str()).unwrap_or("Playlist").to_string();
+    let name = ent["name"].as_str().or(ent["title"].as_str());
     let owner = ent["subtitle"].as_str().unwrap_or("").replace('\u{a0}', " ");
     let cover = best_image(&ent["coverArt"]);
+    if kind == "track" {
+        let title = name.filter(|s| !s.trim().is_empty()).ok_or("Missing Spotify track title")?;
+        let mut artists: Vec<_> = ent["artists"].as_array().into_iter().flatten()
+            .filter_map(|a| a["name"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .collect();
+        if artists.is_empty() && !owner.is_empty() {
+            artists.push(owner);
+        }
+        let track = Track {
+            key: id.into(),
+            title: title.into(),
+            artists,
+            duration_ms: ent["duration"].as_u64().unwrap_or(0),
+            cover: cover.or_else(|| best_image(&ent["visualIdentity"]["image"])),
+            path: None,
+        };
+        return Ok(Playlist {
+            id: "spotify:singles".into(),
+            name: "Imported Songs".into(),
+            owner: String::new(),
+            kind: Kind::Singles,
+            source: String::new(),
+            cover: None,
+            tracks: vec![track],
+        });
+    }
     let album_cover = if kind == "album" { cover.clone() } else { None };
 
     let mut tracks: Vec<Track> = ent["trackList"]
@@ -236,7 +319,7 @@ pub fn import_spotify(link: &str) -> Result<Playlist, String> {
 
     Ok(Playlist {
         id: format!("spotify:{kind}:{id}"),
-        name,
+        name: name.unwrap_or("Playlist").to_owned(),
         owner,
         cover,
         kind: Kind::Spotify,
@@ -379,6 +462,83 @@ pub fn import_local(dir: &Path) -> Result<Playlist, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn embed(kind: &str, id: &str, entity: serde_json::Value) -> Result<Playlist, String> {
+        let data = serde_json::json!({"props":{"pageProps":{"state":{"data":{"entity":entity}}}}});
+        let html = format!(r#"<script id="__NEXT_DATA__" type="application/json">{data}</script>"#);
+        parse_embed(kind, id, &format!("spotify:{kind}:{id}"), &html)
+    }
+
+    #[test]
+    fn track_links_and_uris() {
+        for input in [
+            "https://open.spotify.com/track/abc123?si=xyz",
+            "https://open.spotify.com/intl-de/track/abc123/#details",
+            "https://open.spotify.com/embed/track/abc123",
+            "spotify:track:abc123",
+        ] {
+            assert_eq!(parse_spotify_link(input), Some(("track".into(), "abc123".into())));
+        }
+        for bad in ["spotify:track:", "https://example.com/track/abc", "spotify:track:bad/path", "spotify:artist:abc"] {
+            assert_eq!(parse_spotify_link(bad), None);
+        }
+    }
+
+    #[test]
+    fn track_imports_share_one_collection_and_refresh_in_place() {
+        let mut lib = Library::default();
+        let first = embed("track", "one", serde_json::json!({
+            "name": "First", "duration": 123456,
+            "artists": [{"name": "A, B"}, {"name": "C"}],
+            "coverArt": {"sources": [{"width": 640, "url": "cover"}]}
+        })).unwrap();
+        let t = &first.tracks[0];
+        assert_eq!(t.key, "one");
+        assert_eq!(t.duration_ms, 123456);
+        assert_eq!(t.artists, ["A, B", "C"]);
+        assert_eq!(t.cover.as_deref(), Some("cover"));
+        lib.upsert(first);
+        lib.upsert(embed("track", "two", serde_json::json!({"title":"Second", "subtitle":"Artist"})).unwrap());
+        lib.upsert(embed("track", "one", serde_json::json!({"name":"Updated"})).unwrap());
+        assert_eq!(lib.playlists.len(), 1);
+        let tracks = &lib.playlists[0].tracks;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "Updated");
+        assert_eq!(tracks[1].artists, ["Artist"]);
+        assert!(embed("track", "bad", serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn custom_playlists_keep_local_and_spotify_tracks_after_reload() {
+        let mut lib = Library::default();
+        let album = embed("album", "album1", serde_json::json!({
+            "name":"Record", "coverArt":{"sources":[{"url":"art"}]},
+            "trackList":[{"uri":"spotify:track:one", "title":"First", "subtitle":"Artist"}]
+        })).unwrap();
+        let song = album.tracks[0].clone();
+        lib.upsert(album);
+        assert!(lib.create_playlist("   ").is_err());
+        let index = lib.create_playlist("  Road trip  ").unwrap();
+        assert!(lib.create_playlist("road TRIP").is_err());
+        let pl = &mut lib.playlists[index];
+        assert!(pl.add_track(&song));
+        assert!(!pl.add_track(&song));
+        let local = Track {
+            key: "my.flac".into(), path: Some("my.flac".into()), title: "Local".into(), ..song
+        };
+        assert!(pl.add_track(&local));
+        assert_eq!(lib.remote_tracks().count(), 1);
+        lib.playlists.remove(0);
+        let saved = serde_json::to_string(&lib).unwrap();
+        let loaded: Library = serde_json::from_str(&saved).unwrap();
+        let pl = &loaded.playlists[0];
+        assert_eq!(pl.name, "Road trip");
+        assert_eq!(pl.kind, Kind::Custom);
+        assert_eq!(pl.tracks[0].key, "one");
+        assert_eq!(pl.tracks[0].cover.as_deref(), Some("art"));
+        assert_eq!(pl.tracks[1].path.as_deref(), Some(Path::new("my.flac")));
+        assert_eq!(loaded.remote_tracks().count(), 1);
+    }
+
     #[test]
     fn links() {
         assert_eq!(
@@ -386,6 +546,7 @@ mod tests {
             Some(("playlist".into(), "2CNFnsku451I6EkEvoy3t9".into()))
         );
         assert_eq!(parse_spotify_link("spotify:album:abc123"), Some(("album".into(), "abc123".into())));
+        assert_eq!(parse_spotify_link("spotify:user:someone:playlist:abc"), Some(("playlist".into(), "abc".into())));
         assert_eq!(parse_spotify_link("https://example.com"), None);
     }
     #[test]

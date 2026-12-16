@@ -11,8 +11,9 @@ No Spotify Premium required · No login required · No ads · Open source
 
 ## Features
 
-- Import any **public Spotify playlist or album** by pasting its link
+- Import **Spotify tracks, public playlists and albums** by pasting a link
 - Play **local music folders**
+- Make playlists that mix local files and imported songs
 - Liked Songs, shuffle, repeat, search
 - Blurred cover backdrop and a live sound visualiser
 - Runs on Linux and Windows, uses about 150 to 300 MB of RAM
@@ -24,6 +25,20 @@ Download the latest build from [Releases](../../releases), or build it yourself 
 Spotify songs are played through [yt-dlp](https://github.com/yt-dlp/yt-dlp)
 (plus ffmpeg), so install both and keep yt-dlp up to date. Local folders work without them.
 
+## Using your library
+
+Paste a Spotify link or URI in the bottom-left box and press Enter. Individual
+tracks go into **Imported Songs**. Importing the same track again updates its
+details without adding a duplicate.
+
+Use **+ New playlist** in the sidebar, or click **+** beside any song to
+choose a playlist or create one with that song. Right-click a song in your
+playlist to remove it. Your playlists are saved on this computer. They use
+the original file or cached song, so keep local files in place.
+
+Either shuffle button changes the active queue immediately. The current song
+keeps playing. Turn shuffle off to continue in playlist order.
+
 ## Build and run
 
     cargo build --release
@@ -34,14 +49,14 @@ takes precedence over the one on PATH. Keep it up to date, because old versions
 get HTTP 403 from YouTube.
 
 CLI helpers:
-- `wockyfy import <spotify link | /local/folder> ...`: add playlists
+- `wockyfy import <spotify link | /local/folder> ...`: import tracks, playlists, albums or folders
 - `wockyfy cache`: download every Spotify song now
 - `wockyfy probe`: check that every song file decodes
 
 ## How it works
 
-- `library.rs` reads a playlist from Spotify's public embed page
-  (`open.spotify.com/embed/playlist/<id>`, JSON in `__NEXT_DATA__`). Track covers
+- `library.rs` reads tracks, albums and playlists from Spotify's public embed pages
+  (`open.spotify.com/embed/<type>/<id>`, JSON in `__NEXT_DATA__`). Track covers
   come from `open.spotify.com/oembed`. Local folders are read with lofty.
   The library is saved as JSON in `dirs::data_dir()/wockyfy/library.json`.
 - `fetch.rs`: Spotify only streams full songs to Premium accounts, so each song
@@ -51,6 +66,7 @@ CLI helpers:
   the accent colour.
 - `viz.rs` copies the playing samples (Tap) into a ring buffer, then runs an
   FFT into bands for the bar visualiser.
+- `queue.rs` tracks playback order, shuffle and changes to the active playlist.
 - `app.rs` holds the player state and UI, and `ui.rs` the drawing helpers and icons.
 
 ## Windows

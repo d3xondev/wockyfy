@@ -6,6 +6,7 @@ mod app;
 mod covers;
 mod fetch;
 mod library;
+mod queue;
 mod ui;
 mod viz;
 
@@ -197,7 +198,11 @@ fn cli(args: &[String]) -> bool {
                 };
                 match r {
                     Ok(p) => {
-                        println!("{}: {} songs", p.name, p.tracks.len());
+                        if p.kind == library::Kind::Singles {
+                            println!("{} · {}", p.name, p.tracks[0].title);
+                        } else {
+                            println!("{}: {} songs", p.name, p.tracks.len());
+                        }
                         lib.upsert(p);
                     }
                     Err(e) => eprintln!("{a}: {e}"),
@@ -210,11 +215,9 @@ fn cli(args: &[String]) -> bool {
         Some("cache") => {
             let lib = library::Library::load();
             let tracks: Vec<_> = lib
-                .playlists
-                .iter()
-                .filter(|p| p.kind == library::Kind::Spotify)
-                .flat_map(|p| p.tracks.clone())
+                .remote_tracks()
                 .filter(|t| !fetch::is_cached(&t.key))
+                .cloned()
                 .collect();
             let total = tracks.len();
             let q = std::sync::Mutex::new(tracks);

@@ -1,6 +1,7 @@
 use crate::covers::{Done, Job, Loader};
 use crate::fetch::{audio_path, is_cached, Fetcher};
 use crate::library::{import_local, import_spotify, Kind, Library, Playlist, Track};
+use crate::queue::Queue;
 use crate::ui::{self, *};
 use egui::*;
 use rodio::{Decoder, OutputStream, Sink};
@@ -71,6 +72,14 @@ enum Repeat {
     One,
 }
 
+#[derive(Default)]
+struct PlaylistDialog {
+    song: Option<Track>,
+    name: String,
+    error: Option<&'static str>,
+    focus: bool,
+}
+
 pub struct App {
     lib: Library,
     sel: usize,
@@ -78,14 +87,10 @@ pub struct App {
     link: String,
     importing: Option<Receiver<Result<Playlist, String>>>,
     audio: Option<Audio>,
-    // play context
-    ctx_pl: usize,
-    order: Vec<usize>,
-    pos: usize,
-    current: Option<(usize, usize)>,
+    playlist_dialog: Option<PlaylistDialog>,
+    queue: Queue,
     now: Option<Track>,
     state: PState,
-    shuffle: bool,
     repeat: Repeat,
     fetcher: Fetcher,
     covers: Loader,
@@ -97,7 +102,6 @@ pub struct App {
     bg_t: f32,
     toast: Option<(String, f64)>,
     seek_drag: Option<f32>,
-    rng: u64,
     scroll_to_top: bool,
     viz: crate::viz::Analyzer,
 }
@@ -110,12 +114,10 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let fetcher = Fetcher::new(3, move || ctx.request_repaint());
         // get every Spotify song ready in the background
-        for p in lib.playlists.iter().filter(|p| p.kind == Kind::Spotify) {
-            for t in &p.tracks {
-                fetcher.request(t, false);
-            }
+        for t in lib.remote_tracks() {
+            fetcher.request(t, false);
         }
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7) | 1;
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
         let sel = if lib.playlists[0].tracks.is_empty() && lib.playlists.len() > 1 { 1 } else { 0 };
         App {
             lib,
@@ -124,13 +126,10 @@ impl App {
             link: String::new(),
             importing: None,
             audio: Audio::new(),
-            ctx_pl: 0,
-            order: vec![],
-            pos: 0,
-            current: None,
+            playlist_dialog: None,
+            queue: Queue::new(seed),
             now: None,
             state: PState::Idle,
-            shuffle: false,
             repeat: Repeat::Off,
             fetcher,
             covers: Loader::new(6, cc.egui_ctx.clone()),
@@ -142,17 +141,9 @@ impl App {
             bg_t: 1.0,
             toast: None,
             seek_drag: None,
-            rng: seed,
             scroll_to_top: false,
             viz: crate::viz::Analyzer::new(),
         }
-    }
-
-    fn rand(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
     }
 
     fn toast(&mut self, ctx: &Context, s: impl Into<String>) {
@@ -167,36 +158,53 @@ impl App {
         self.lib.playlists[0].tracks.iter().any(|t| t.key == key)
     }
 
-    /// Like / unlike. Liked Songs is playlist 0; keep the play queue valid
-    /// when it changes under a song that's playing from it.
+    fn remove_track(&mut self, pl: usize, i: usize) {
+        self.lib.playlists[pl].tracks.remove(i);
+        self.queue.remove(pl, i);
+        self.lib.save();
+    }
+
+    fn add_track(&mut self, pl: usize, t: &Track) {
+        if self.lib.playlists[pl].add_track(t) {
+            self.queue.extend_to(pl, self.lib.playlists[pl].tracks.len());
+            self.lib.save();
+        }
+    }
+
     fn toggle_like(&mut self, t: &Track) {
-        let liked = &mut self.lib.playlists[0].tracks;
-        if let Some(i) = liked.iter().position(|x| x.key == t.key) {
-            liked.remove(i);
-            if self.ctx_pl == 0 {
-                let removed_at = self.order.iter().position(|&x| x == i);
-                self.order.retain(|&x| x != i);
-                for x in self.order.iter_mut() {
-                    if *x > i {
-                        *x -= 1;
-                    }
-                }
-                if let Some(at) = removed_at {
-                    if at <= self.pos && self.pos > 0 {
-                        self.pos -= 1;
-                    }
-                }
-            }
-            self.current = match self.current {
-                Some((0, ti)) if ti == i => None,
-                Some((0, ti)) if ti > i => Some((0, ti - 1)),
-                c => c,
-            };
+        if let Some(i) = self.lib.playlists[0].tracks.iter().position(|x| x.key == t.key) {
+            self.remove_track(0, i);
         } else {
-            liked.push(t.clone());
-            if self.ctx_pl == 0 && !self.order.is_empty() {
-                self.order.push(liked.len() - 1);
-            }
+            self.add_track(0, t);
+        }
+    }
+
+    fn select_playlist(&mut self, pl: usize) {
+        self.sel = pl;
+        self.query.clear();
+        self.scroll_to_top = true;
+    }
+
+    fn stop_queue(&mut self) {
+        self.queue.start(0, 0, None);
+        self.now = None;
+        self.state = PState::Idle;
+        if let Some(a) = &mut self.audio {
+            a.stop();
+        }
+    }
+
+    fn remove_playlist(&mut self, i: usize) {
+        self.lib.playlists.remove(i);
+        if self.queue.playlist == i {
+            self.stop_queue();
+        } else if self.queue.playlist > i {
+            self.queue.playlist -= 1;
+        }
+        if self.sel == i {
+            self.select_playlist(0);
+        } else if self.sel > i {
+            self.sel -= 1;
         }
         self.lib.save();
     }
@@ -226,38 +234,15 @@ impl App {
         if n == 0 {
             return;
         }
-        let mut order: Vec<usize> = (0..n).collect();
-        if self.shuffle {
-            for i in (1..n).rev() {
-                let j = (self.rand() % (i as u64 + 1)) as usize;
-                order.swap(i, j);
-            }
-            if let Some(s) = start {
-                let at = order.iter().position(|&x| x == s).unwrap();
-                order.swap(0, at);
-            }
-            self.pos = 0;
-        } else {
-            self.pos = start.unwrap_or(0);
-        }
-        self.ctx_pl = pl;
-        self.order = order;
+        self.queue.start(pl, n, start);
         self.load_current(ctx);
     }
 
     fn load_current(&mut self, ctx: &Context) {
-        let Some(&ti) = self.order.get(self.pos) else { return };
-        let pl = self.ctx_pl;
+        let Some((pl, ti)) = self.queue.current() else { return };
         let t = self.lib.playlists[pl].tracks[ti].clone();
-        self.current = Some((pl, ti));
         self.now = Some(t.clone());
-        // prefetch the next two, then the current one first in line
-        for k in 1..=2 {
-            if let Some(&n) = self.order.get(self.pos + k) {
-                let nt = self.lib.playlists[pl].tracks[n].clone();
-                self.fetcher.request(&nt, true);
-            }
-        }
+        self.prefetch();
         let path: Option<PathBuf> = match &t.path {
             Some(p) => Some(p.clone()),
             None if is_cached(&t.key) => Some(audio_path(&t.key)),
@@ -273,6 +258,17 @@ impl App {
                 self.state = PState::Loading;
             }
         }
+    }
+
+    fn prefetch(&self) {
+        for i in self.queue.upcoming().take(2) {
+            self.fetcher.request(&self.lib.playlists[self.queue.playlist].tracks[i], true);
+        }
+    }
+
+    fn toggle_shuffle(&mut self) {
+        self.queue.toggle_shuffle();
+        self.prefetch();
     }
 
     fn start_file(&mut self, ctx: &Context, p: &Path) {
@@ -291,10 +287,7 @@ impl App {
     }
 
     fn step(&mut self, ctx: &Context, dir: i32, auto: bool) {
-        if self.order.is_empty() {
-            return;
-        }
-        if auto && self.repeat == Repeat::One {
+        if auto && self.repeat == Repeat::One && self.queue.current().is_some() {
             self.load_current(ctx);
             return;
         }
@@ -303,21 +296,14 @@ impl App {
             self.seek(0.0);
             return;
         }
-        let n = self.order.len() as i32;
-        let next = self.pos as i32 + dir;
-        if next >= n || next < 0 {
-            if auto && self.repeat == Repeat::Off {
-                self.state = PState::Idle;
-                if let Some(a) = &mut self.audio {
-                    a.stop();
-                }
-                return;
-            }
-            self.pos = next.rem_euclid(n) as usize;
+        if self.queue.advance(dir, !auto || self.repeat != Repeat::Off) {
+            self.load_current(ctx);
         } else {
-            self.pos = next as usize;
+            self.state = PState::Idle;
+            if let Some(a) = &mut self.audio {
+                a.stop();
+            }
         }
-        self.load_current(ctx);
     }
 
     fn toggle(&mut self, ctx: &Context) {
@@ -335,7 +321,7 @@ impl App {
                 self.state = PState::Playing;
             }
             PState::Idle => {
-                if self.current.is_some() {
+                if self.queue.current().is_some() {
                     self.load_current(ctx);
                 } else {
                     let sel = self.sel.min(self.lib.playlists.len().saturating_sub(1));
@@ -405,18 +391,33 @@ impl App {
                 self.importing = None;
                 match r {
                     Ok(p) => {
-                        let msg = format!("Added {} · {} songs", p.name, p.tracks.len());
-                        if p.kind == Kind::Spotify {
-                            for t in &p.tracks {
-                                self.fetcher.request(t, false);
+                        let single = p.kind == Kind::Singles;
+                        let msg = if single {
+                            format!("{} · Imported Songs", p.tracks[0].title)
+                        } else {
+                            format!("Added {} · {} songs", p.name, p.tracks.len())
+                        };
+                        for t in &p.tracks {
+                            self.fetcher.request(t, false);
+                        }
+                        let i = self.lib.upsert(p);
+                        if self.queue.playlist == i {
+                            let tracks = &self.lib.playlists[i].tracks;
+                            if single {
+                                // Only append newly imported songs. Preserve shuffle history.
+                                self.queue.extend_to(i, tracks.len());
+                            } else if let Some(now) = &self.now {
+                                if let Some(at) = tracks.iter().position(|t| t.key == now.key) {
+                                    self.queue.start(i, tracks.len(), Some(at));
+                                } else {
+                                    self.stop_queue();
+                                }
                             }
                         }
-                        let id = p.id.clone();
-                        self.lib.upsert(p);
                         self.lib.save();
                         let extra = crate::fallback_fonts_for(&library_text(&self.lib));
                         crate::setup_style(ctx, &extra);
-                        self.sel = self.lib.playlists.iter().position(|x| x.id == id).unwrap_or(0);
+                        self.select_playlist(i);
                         self.link.clear();
                         self.toast(ctx, msg);
                     }
@@ -468,7 +469,7 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &Context) {
-        if ctx.wants_keyboard_input() {
+        if self.playlist_dialog.is_some() || ctx.wants_keyboard_input() {
             return;
         }
         let (space, left, right, n, p, up, down) = ctx.input(|i| {
@@ -529,6 +530,7 @@ impl eframe::App for App {
             self.draw_toast(ui, main);
             self.window_resize(ui, full);
         });
+        self.draw_playlist_dialog(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -698,10 +700,96 @@ impl App {
         }
     }
 
+    fn draw_playlist_dialog(&mut self, ctx: &Context) {
+        let Some(mut dialog) = self.playlist_dialog.take() else { return };
+        let mut target = None;
+        let mut create = false;
+        let mut cancel = false;
+        let accent = self.accent();
+        let frame = Frame::popup(&ctx.style()).inner_margin(20).corner_radius(16)
+            .fill(Color32::from_rgb(28, 26, 38)).stroke(Stroke::new(1.0_f32, white(36)));
+        let modal = Modal::new(Id::new("playlist_dialog")).frame(frame).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            let heading = if dialog.song.is_some() { "Add to playlist" } else { "New playlist" };
+            ui.label(RichText::new(heading).font(display(23.0)).color(white(245)));
+            if let Some(song) = &dialog.song {
+                ui.add(Label::new(RichText::new(&song.title).font(regular(14.0)).color(white(165))).truncate());
+                ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                    for (i, pl) in self.lib.playlists.iter().enumerate().filter(|(_, p)| p.kind == Kind::Custom) {
+                        let added = pl.tracks.iter().any(|t| t.key == song.key);
+                        let label = if added { format!("Added · {}", pl.name) } else { pl.name.clone() };
+                        let button = Button::new(RichText::new(label).font(semibold(14.0)))
+                            .min_size(vec2(340.0, 34.0)).corner_radius(8).truncate();
+                        if ui.add_enabled(!added, button).clicked() {
+                            target = Some(i);
+                        }
+                    }
+                });
+                ui.separator();
+                ui.label(RichText::new("New playlist").font(semibold(14.0)));
+            }
+            let input = ui.add(TextEdit::singleline(&mut dialog.name).hint_text("Playlist name")
+                .font(regular(15.0)).char_limit(80).desired_width(f32::INFINITY).margin(vec2(10.0, 9.0)));
+            if dialog.focus {
+                input.request_focus();
+                dialog.focus = false;
+            }
+            if input.changed() {
+                dialog.error = None;
+            }
+            if let Some(error) = dialog.error {
+                ui.colored_label(Color32::from_rgb(255, 166, 166), error);
+            }
+            let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if dialog.song.is_some() { "Create and add" } else { "Create" };
+                let button = Button::new(RichText::new(label).font(semibold(14.0)).color(Color32::from_rgb(16, 14, 24)))
+                    .fill(accent).min_size(vec2(130.0, 34.0)).corner_radius(17);
+                create = ui.add_enabled(!dialog.name.trim().is_empty(), button).clicked() || enter;
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            return;
+        }
+        if create {
+            match self.lib.create_playlist(&dialog.name) {
+                Ok(i) => {
+                    target = Some(i);
+                    let extra = crate::fallback_fonts_for(&library_text(&self.lib));
+                    crate::setup_style(ctx, &extra);
+                }
+                Err(error) => {
+                    dialog.error = Some(error);
+                    dialog.focus = true;
+                }
+            }
+        }
+        if let Some(i) = target {
+            if let Some(song) = &dialog.song {
+                self.add_track(i, song);
+                self.toast(ctx, format!("Added to {}", self.lib.playlists[i].name));
+            } else {
+                self.lib.save();
+                self.select_playlist(i);
+            }
+        } else {
+            self.playlist_dialog = Some(dialog);
+        }
+    }
+
     fn draw_sidebar(&mut self, ui: &mut Ui, r: Rect) {
         let ctx = ui.ctx().clone();
         let inner = r.shrink(14.0);
         ui::text(ui, pos2(inner.min.x + 6.0, inner.min.y + 8.0), Align2::LEFT_TOP, "LIBRARY", semibold(11.0), white(120), 200.0);
+
+        let create = Rect::from_min_size(pos2(inner.max.x - 112.0, inner.min.y), vec2(112.0, 27.0));
+        let button = Button::new(RichText::new("+ New playlist").font(semibold(13.0)).color(self.accent()))
+            .fill(white(15)).corner_radius(14);
+        if ui.put(create, button).clicked() {
+            self.playlist_dialog = Some(PlaylistDialog { focus: true, ..Default::default() });
+        }
 
         // import box at the bottom
         let imp = Rect::from_min_max(pos2(inner.min.x, inner.max.y - 40.0), inner.max);
@@ -710,7 +798,7 @@ impl App {
         let list = Rect::from_min_max(pos2(inner.min.x, inner.min.y + 34.0), pos2(inner.max.x, list_bottom));
 
         let accent = self.accent();
-        let playing_pl = if self.state != PState::Idle { self.current.map(|c| c.0) } else { None };
+        let playing_pl = if self.state != PState::Idle { self.queue.current().map(|c| c.0) } else { None };
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
             ui.set_clip_rect(list);
             ScrollArea::vertical().id_salt("side").auto_shrink([false, false]).show(ui, |ui| {
@@ -723,9 +811,9 @@ impl App {
                     if fill > 0.0 {
                         ui.painter().rect_filled(row, 12, white(fill as u8));
                     }
-                    let (name, owner, count, kind, cover) = {
+                    let (name, count, kind, cover) = {
                         let p = &self.lib.playlists[i];
-                        (p.name.clone(), p.owner.clone(), p.tracks.len(), p.kind.clone(), p.cover.clone().or_else(|| p.tracks.first().and_then(|t| t.cover.clone())))
+                        (p.name.clone(), p.tracks.len(), p.kind.clone(), p.cover.clone().or_else(|| p.tracks.first().and_then(|t| t.cover.clone())))
                     };
                     let cr = Rect::from_min_size(row.min + vec2(8.0, 8.0), vec2(42.0, 42.0));
                     if kind == Kind::Liked {
@@ -737,20 +825,19 @@ impl App {
                     let tx = cr.max.x + 12.0;
                     let tw = row.max.x - tx - 22.0;
                     ui::text(ui, pos2(tx, row.center().y - 9.0), Align2::LEFT_CENTER, &name, semibold(14.0), white(240), tw);
-                    let sub = match kind {
-                        Kind::Spotify => format!("Spotify · {count} songs"),
-                        Kind::Local => format!("Local · {count} songs"),
-                        Kind::Liked => format!("{count} song{}", if count == 1 { "" } else { "s" }),
+                    let prefix = match kind {
+                        Kind::Spotify | Kind::Singles => "Spotify · ",
+                        Kind::Local => "Local · ",
+                        Kind::Custom => "Playlist · ",
+                        Kind::Liked => "",
                     };
-                    let _ = owner;
+                    let sub = format!("{prefix}{count} song{}", if count == 1 { "" } else { "s" });
                     ui::text(ui, pos2(tx, row.center().y + 10.0), Align2::LEFT_CENTER, &sub, regular(12.0), white(130), tw);
                     if playing_pl == Some(i) {
                         eq_bars(ui.painter(), pos2(row.max.x - 16.0, row.center().y), ui.input(|i| i.time), accent, self.state == PState::Playing);
                     }
                     if resp.clicked() {
-                        self.sel = i;
-                        self.query.clear();
-                        self.scroll_to_top = true;
+                        self.select_playlist(i);
                     }
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -762,24 +849,13 @@ impl App {
                             ui.close_menu();
                         }
                         if self.lib.playlists[i].kind != Kind::Liked && ui.button("Remove").clicked() {
-                            self.lib.playlists.remove(i);
-                            self.lib.save();
-                            self.sel = 0;
-                            self.current = None;
-                            self.state = PState::Idle;
-                            if let Some(a) = &mut self.audio {
-                                a.stop();
-                            }
+                            self.remove_playlist(i);
                             ui.close_menu();
                         }
                     });
                     if i >= self.lib.playlists.len() - 1 {
                         break;
                     }
-                }
-                if self.lib.playlists.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Paste a public Spotify playlist link below to start.").color(white(150)));
                 }
             });
         });
@@ -798,7 +874,7 @@ impl App {
         let te = ui.put(
             field,
             TextEdit::singleline(&mut self.link)
-                .hint_text(RichText::new(if busy { "Importing…" } else { "Paste Spotify playlist link" }).color(white(110)))
+                .hint_text(RichText::new(if busy { "Importing…" } else { "Spotify link or folder path" }).color(white(110)))
                 .frame(false)
                 .font(regular(13.0))
                 .text_color(white(230))
@@ -819,7 +895,7 @@ impl App {
         let Some(pl) = self.lib.playlists.get(self.sel).cloned() else {
             let c = r.center();
             ui::text(ui, c - vec2(0.0, 12.0), Align2::CENTER_CENTER, "Nothing here yet", display(28.0), white(230), r.width());
-            ui::text(ui, c + vec2(0.0, 20.0), Align2::CENTER_CENTER, "Paste a public Spotify playlist link on the left.", regular(14.0), white(140), r.width());
+            ui::text(ui, c + vec2(0.0, 20.0), Align2::CENTER_CENTER, "Paste a Spotify link on the left.", regular(14.0), white(140), r.width());
             return;
         };
         let accent = self.accent();
@@ -839,6 +915,8 @@ impl App {
         let hw = inner.max.x - hx;
         let kind_label = match pl.kind {
             Kind::Spotify => "SPOTIFY PLAYLIST",
+            Kind::Singles => "SPOTIFY TRACKS",
+            Kind::Custom => "YOUR PLAYLIST",
             Kind::Local => "LOCAL FILES",
             Kind::Liked => "YOUR LIKES",
         };
@@ -860,32 +938,23 @@ impl App {
         let presp = ui.interact(Rect::from_center_size(play_c, vec2(44.0, 44.0)), ui.id().with("bigplay"), Sense::click());
         let ph = ui.ctx().animate_bool_with_time(presp.id, presp.hovered(), 0.12);
         ui.painter().circle_filled(play_c, 22.0 + ph * 1.5, accent);
-        let this_playing = self.current.map(|c| c.0) == Some(self.sel) && self.state == PState::Playing && self.ctx_pl == self.sel;
+        let this_playing = self.queue.current().map(|c| c.0) == Some(self.sel) && self.state == PState::Playing;
         icon(ui.painter(), play_c, 18.0, if this_playing { Icon::Pause } else { Icon::Play }, Color32::from_rgb(16, 14, 24));
         if presp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if presp.clicked() {
-            if self.ctx_pl == self.sel && self.current.map(|c| c.0) == Some(self.sel) && self.state != PState::Idle {
+            if self.queue.current().map(|c| c.0) == Some(self.sel) && self.state != PState::Idle {
                 self.toggle(&ui.ctx().clone());
             } else {
                 self.play_playlist(&ui.ctx().clone(), self.sel, None);
             }
         }
-        let sh_col = if self.shuffle { accent } else { white(170) };
+        let sh_col = if self.queue.shuffle { accent } else { white(170) };
         if icon_button(ui, pos2(play_c.x + 50.0, by), 36.0, Icon::Shuffle, sh_col, "hshuffle").clicked() {
-            self.shuffle = !self.shuffle;
-            if !self.shuffle {
-                // keep the current song, continue in playlist order
-                if let Some((p, t)) = self.current {
-                    if p == self.ctx_pl {
-                        self.order = (0..self.lib.playlists[p].tracks.len()).collect();
-                        self.pos = t;
-                    }
-                }
-            }
+            self.toggle_shuffle();
         }
-        if self.shuffle {
+        if self.queue.shuffle {
             ui.painter().circle_filled(pos2(play_c.x + 50.0, by + 15.0), 2.0, accent);
         }
 
@@ -921,14 +990,18 @@ impl App {
         if pl.kind == Kind::Liked && pl.tracks.is_empty() {
             ui::text(ui, pos2(list.center().x, list.min.y + 60.0), Align2::CENTER_CENTER, "Songs you like show up here. Hover a song and tap the heart.", regular(14.0), white(150), list.width());
         }
+        if pl.kind == Kind::Custom && pl.tracks.is_empty() {
+            ui::text(ui, pos2(list.center().x, list.min.y + 60.0), Align2::CENTER_CENTER, "Click + beside any song in your library to add it here.", regular(14.0), white(160), list.width());
+        }
         let row_h = 58.0;
         let time = ui.input(|i| i.time);
-        let cur = self.current;
+        let cur = self.queue.current();
         let live = self.state == PState::Playing;
         let loading = self.state == PState::Loading;
         let sel = self.sel;
         let mut clicked: Option<usize> = None;
         let mut like: Option<Track> = None;
+        let mut remove = None;
         ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
             ui.set_clip_rect(list);
             let mut sa = ScrollArea::vertical().id_salt(("tracks", sel)).auto_shrink([false, false]);
@@ -967,13 +1040,18 @@ impl App {
                     let tex = self.thumb(&t.cover);
                     paint_cover(ui, cr, tex, 6, &t.title);
                     let tx = cr.max.x + 14.0;
-                    let tw = (xd - 70.0 - tx).max(40.0);
+                    let tw = (xd - 111.0 - tx).max(40.0);
                     let tc = if is_cur { accent } else { white(240) };
                     ui::text(ui, pos2(tx, cy - 9.0), Align2::LEFT_CENTER, &t.title, semibold(14.0), tc, tw);
                     let art = if t.artists.is_empty() { "Unknown artist".to_string() } else { t.artist_line() };
                     ui::text(ui, pos2(tx, cy + 10.0), Align2::LEFT_CENTER, &art, regular(12.5), white(140), tw);
                     if t.duration_ms > 0 {
                         ui::text(ui, pos2(xd, cy), Align2::RIGHT_CENTER, &fmt_time(t.duration_ms), regular(13.0), white(130), 60.0);
+                    }
+                    let add = icon_button(ui, pos2(xd - 94.0, cy), 30.0, Icon::Plus, white(if over { 230 } else { 120 }), &format!("add{ti}"));
+                    if add.on_hover_text("Add to playlist").clicked() {
+                        self.playlist_dialog = Some(PlaylistDialog { song: Some(t.clone()), ..Default::default() });
+                        continue;
                     }
                     let liked = self.is_liked(&t.key);
                     if liked || h > 0.05 {
@@ -986,18 +1064,33 @@ impl App {
                     } else if resp.clicked() {
                         clicked = Some(ti);
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Add to playlist").clicked() {
+                            self.playlist_dialog = Some(PlaylistDialog { song: Some(t.clone()), ..Default::default() });
+                            ui.close_menu();
+                        }
+                        if matches!(pl.kind, Kind::Custom | Kind::Singles | Kind::Liked) &&
+                            ui.button("Remove from this playlist").clicked() {
+                            remove = Some(ti);
+                            ui.close_menu();
+                        }
+                    });
                     if over {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                 }
             });
         });
+        if let Some(i) = remove {
+            self.remove_track(sel, i);
+            return;
+        }
         if let Some(t) = like {
             self.toggle_like(&t);
         }
         if let Some(ti) = clicked {
             let ctx = ui.ctx().clone();
-            if self.current == Some((sel, ti)) && self.state != PState::Idle {
+            if self.queue.current() == Some((sel, ti)) && self.state != PState::Idle {
                 self.toggle(&ctx);
             } else {
                 self.play_playlist(&ctx, sel, Some(ti));
@@ -1041,9 +1134,9 @@ impl App {
         let cx = r.center().x;
         let ty = cy - 13.0;
         let col = white(215);
-        let sh = if self.shuffle { accent } else { white(150) };
+        let sh = if self.queue.shuffle { accent } else { white(150) };
         if icon_button(ui, pos2(cx - 92.0, ty), 32.0, Icon::Shuffle, sh, "shuffle").clicked() {
-            self.shuffle = !self.shuffle;
+            self.toggle_shuffle();
         }
         if icon_button(ui, pos2(cx - 46.0, ty), 34.0, Icon::Prev, col, "prev").clicked() {
             self.step(&ctx, -1, false);
