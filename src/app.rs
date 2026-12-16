@@ -1166,6 +1166,23 @@ impl App {
                         clicked = Some(ti);
                     }
                     resp.context_menu(|ui| {
+                        if t.path.is_none() && !busy && is_cached(&t.key)
+                            && ui.button("Wrong song? Retry with spotDL")
+                                .on_hover_text("Set this recording aside and look for the Spotify version again.").clicked()
+                        {
+                            match crate::fetch::reject_recording(t) {
+                                Ok(()) => {
+                                    self.alternates.remove(&t.key);
+                                    if self.now.as_ref().is_some_and(|now| now.key == t.key) {
+                                        self.stop_queue();
+                                    }
+                                    self.fetcher.request(t, true);
+                                    self.toast(ui.ctx(), "Old recording backed up. Checking spotDL…");
+                                }
+                                Err(e) => self.toast(ui.ctx(), e),
+                            }
+                            ui.close_menu();
+                        }
                         if t.path.is_none() && !busy {
                             if let Some(ms) = crate::fetch::offered_duration(&t.key) {
                                 if ui.button(format!("Use short edit ({})", fmt_time(ms))).clicked() {

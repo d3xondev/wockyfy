@@ -22,11 +22,15 @@ No Spotify Premium required · No login required · No ads · Open source
 
 Download the latest build from [Releases](../../releases), or build it yourself (see below).
 
-Spotify links supply the song list, artists and artwork. For full audio, WOCKYFY
-searches YouTube and, if needed, SoundCloud using [yt-dlp](https://github.com/yt-dlp/yt-dlp)
-and ffmpeg. Install both and keep yt-dlp up to date. Local folders work without them.
-No account, browser cookies or Premium subscription is required. A matching
-full recording may be unavailable, and a match can differ from the Spotify version.
+Install [spotDL](https://github.com/spotDL/spotify-downloader) and FFmpeg for
+Spotify imports. WOCKYFY uses the public Spotify link for metadata and passes
+the individual track URL to spotDL for audio. Local folders work without
+either tool. No login, browser cookies or Premium subscription is required.
+
+spotDL searches other audio services, including YouTube Music. WOCKYFY
+checks the recording against a public Spotify sample and compares the
+duration before saving it. A song stays unavailable if no sample is available
+or the recording fails those checks.
 
 ## Using your library
 
@@ -46,11 +50,15 @@ keeps playing. Turn shuffle off to continue in playlist order.
 
 **Finding audio** counts pending searches. An **!** beside a song means WOCKYFY
 could not prepare full audio. Hover over the row to see why. Click the song to
-retry it, or use **Retry** in the sidebar for the whole library. If YouTube
-asks for sign-in, background searches pause there for 15 minutes while WOCKYFY
-looks for SoundCloud matches. A shared VPN address can trigger this check.
-After a connection change, press **Retry** to clear the pause. WOCKYFY uses
-your system connection and never changes VPN settings.
+retry it, or use **Retry** in the sidebar for the whole library. A shared
+VPN address can trigger verification on spotDL's audio providers. WOCKYFY
+uses your system connection and never changes your VPN settings.
+
+If an old download plays the wrong song, right-click it and choose **Wrong
+song? Retry with spotDL**. The player moves the old file into
+`audio/rejected/` in its cache before looking for a verified replacement.
+This affects every playlist that uses that Spotify track ID. Local files
+are left alone.
 
 Right-click a song and choose **Play Spotify preview** to hear a short sample
 when Spotify offers one. The preview plays once and stays separate from cached
@@ -74,9 +82,11 @@ labelled **Alternate** and show their actual playing time.
     cargo build --release
     ./target/release/wockyfy
 
-Needs `yt-dlp` (and ffmpeg) for Spotify songs. A copy in `<data dir>/wockyfy/bin/yt-dlp` (`yt-dlp.exe` on Windows)
-takes precedence over the one on PATH. Keep it up to date, because old versions
-get HTTP 403 from YouTube.
+WOCKYFY looks for `spotdl` (`spotdl.exe` on Windows) in its data directory
+under `bin`, beside the player, then on PATH. Use spotDL 4.6 or a compatible
+version. Place FFmpeg beside the player or on PATH. Only the optional
+`match` command for a SoundCloud or Bandcamp URL needs a separate `yt-dlp`
+executable.
 
 CLI helpers:
 - `wockyfy import <spotify link | /local/folder> ...`: import tracks, playlists, albums or folders
@@ -89,11 +99,10 @@ CLI helpers:
   (`open.spotify.com/embed/<type>/<id>`, JSON in `__NEXT_DATA__`). Track covers
   come from `open.spotify.com/oembed`. Local folders are read with lofty.
   The library is saved as JSON in `dirs::data_dir()/wockyfy/library.json`.
-- `fetch.rs` checks duration before saving full audio as
-  `dirs::cache_dir()/wockyfy/audio/<spotify track id>.m4a`. It ranks
-  multiple results by artist, title and duration. When credits differ,
-  `fingerprint.rs` checks the audio against a Spotify sample before caching.
-  The player shows the audio source beside the artist.
+- `fetch.rs` runs spotDL in a temporary directory for each missing track.
+  `fingerprint.rs` compares changes in the audio spectrum across three
+  sections of the Spotify sample. Verified files are cached at
+  `dirs::cache_dir()/wockyfy/audio/<spotify track id>.m4a`.
 - `covers.rs` loads covers off the UI thread and makes the blurred backdrop and
   the accent colour.
 - `viz.rs` copies the playing samples (Tap) into a ring buffer, then runs an
@@ -109,10 +118,8 @@ Builds and runs natively on Windows 10/11 (MSVC toolchain):
     target\release\wockyfy.exe
 
 What the port changed:
-- `fetch.rs`: runs `yt-dlp.exe` without a console window flashing up
-  (`CREATE_NO_WINDOW`). yt-dlp is looked up in `%APPDATA%\wockyfy\bin\`, then
-  next to `wockyfy.exe`, then on PATH. An `ffmpeg.exe` next to `wockyfy.exe` is
-  passed to yt-dlp with `--ffmpeg-location`; otherwise ffmpeg from PATH is used.
+- `fetch.rs` starts spotDL without a console window. Put `spotdl.exe` in
+  `%APPDATA%\wockyfy\bin`, beside `wockyfy.exe`, or on PATH.
 - `main.rs`: no fontconfig on Windows. Segoe UI and Segoe UI Symbol are always
   loaded as fallbacks; for other characters (CJK, Korean, Indic, ...) a list of
   fonts that ship with Windows is checked glyph by glyph (`ttf-parser`), including
