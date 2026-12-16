@@ -5,6 +5,7 @@
 mod app;
 mod covers;
 mod fetch;
+mod fingerprint;
 mod library;
 mod queue;
 mod ui;
@@ -211,6 +212,26 @@ fn cli(args: &[String]) -> bool {
             lib.save();
             true
         }
+        Some("match") => {
+            let offer = args.get(1).is_some_and(|a| a == "--offer-edit");
+            let [link, input] = &args[1 + usize::from(offer)..] else {
+                eprintln!("Usage: wockyfy match [--offer-edit] <Spotify track link> <audio file or track URL>");
+                std::process::exit(2);
+            };
+            let lib = library::Library::load();
+            let id = library::parse_spotify_link(link).filter(|(kind, _)| kind == "track").map(|(_, id)| id);
+            let mut tracks = lib.remote_tracks();
+            let Some(song) = tracks.find(|t| Some(&t.key) == id.as_ref()) else {
+                eprintln!("Import the Spotify track or playlist first");
+                std::process::exit(2);
+            };
+            match fetch::match_recording(song, input, offer) {
+                Ok(()) if offer => println!("Short edit available from the song’s right-click menu"),
+                Ok(()) => println!("Matched {} - {}", song.artist_line(), song.title),
+                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+            }
+            true
+        }
         // download every Spotify song now (so playback is instant later)
         Some("cache") => {
             let lib = library::Library::load();
@@ -287,7 +308,7 @@ fn attach_console() {
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(windows)]
-    if matches!(args.first().map(|s| s.as_str()), Some("import" | "cache" | "probe")) {
+    if matches!(args.first().map(|s| s.as_str()), Some("import" | "match" | "cache" | "probe")) {
         attach_console();
     }
     if cli(&args) {

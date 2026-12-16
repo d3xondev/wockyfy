@@ -87,6 +87,7 @@ struct PlaylistDialog {
 
 pub struct App {
     lib: Library,
+    alternates: HashMap<String, u64>,
     sel: usize,
     query: String,
     link: String,
@@ -128,6 +129,7 @@ impl App {
         let sel = if lib.playlists[0].tracks.is_empty() && lib.playlists.len() > 1 { 1 } else { 0 };
         App {
             lib,
+            alternates: crate::fetch::alternate_durations(),
             sel,
             query: String::new(),
             link: String::new(),
@@ -252,7 +254,11 @@ impl App {
     fn load_current(&mut self, ctx: &Context) {
         let Some((pl, ti)) = self.queue.current() else { return };
         let t = self.lib.playlists[pl].tracks[ti].clone();
-        self.now = Some(t.clone());
+        let mut playing = t.clone();
+        if let Some(&ms) = self.alternates.get(&t.key) {
+            playing.duration_ms = ms;
+        }
+        self.now = Some(playing);
         self.audio_source = None;
         self.preview_rx = None;
         self.prefetch();
@@ -1008,7 +1014,7 @@ impl App {
         };
         ui::text(ui, pos2(hx, cover_r.min.y + 26.0), Align2::LEFT_CENTER, kind_label, semibold(11.0), white(150), hw);
         ui::text(ui, pos2(hx - 2.0, cover_r.min.y + 66.0), Align2::LEFT_CENTER, &pl.name, display(46.0), white(250), hw);
-        let total: u64 = pl.tracks.iter().map(|t| t.duration_ms).sum();
+        let total: u64 = pl.tracks.iter().map(|t| self.alternates.get(&t.key).copied().unwrap_or(t.duration_ms)).sum();
         let mins = total / 60000;
         let dur = if mins >= 60 { format!("{} h {} min", mins / 60, mins % 60) } else { format!("{mins} min") };
         let meta = if pl.owner.is_empty() || pl.kind == Kind::Local {
@@ -1134,10 +1140,14 @@ impl App {
                     let tw = (xd - 111.0 - tx).max(40.0);
                     let tc = if is_cur { accent } else { white(240) };
                     ui::text(ui, pos2(tx, cy - 9.0), Align2::LEFT_CENTER, &t.title, semibold(14.0), tc, tw);
-                    let art = if t.artists.is_empty() { "Unknown artist".to_string() } else { t.artist_line() };
+                    let alternate = self.alternates.get(&t.key).copied();
+                    let art = if alternate.is_some() {
+                        format!("Alternate · {}", t.artist_line())
+                    } else if t.artists.is_empty() { "Unknown artist".to_string() } else { t.artist_line() };
                     ui::text(ui, pos2(tx, cy + 10.0), Align2::LEFT_CENTER, &art, regular(12.5), white(140), tw);
-                    if t.duration_ms > 0 {
-                        ui::text(ui, pos2(xd, cy), Align2::RIGHT_CENTER, &fmt_time(t.duration_ms), regular(13.0), white(130), 60.0);
+                    let ms = alternate.unwrap_or(t.duration_ms);
+                    if ms > 0 {
+                        ui::text(ui, pos2(xd, cy), Align2::RIGHT_CENTER, &fmt_time(ms), regular(13.0), white(130), 60.0);
                     }
                     let add = icon_button(ui, pos2(xd - 94.0, cy), 30.0, Icon::Plus, white(if over { 230 } else { 120 }), &format!("add{ti}"));
                     if add.on_hover_text("Add to playlist").clicked() {
@@ -1156,6 +1166,20 @@ impl App {
                         clicked = Some(ti);
                     }
                     resp.context_menu(|ui| {
+                        if t.path.is_none() && !busy {
+                            if let Some(ms) = crate::fetch::offered_duration(&t.key) {
+                                if ui.button(format!("Use short edit ({})", fmt_time(ms))).clicked() {
+                                    match crate::fetch::use_edit(&t.key) {
+                                        Ok(ms) => {
+                                            self.alternates.insert(t.key.clone(), ms);
+                                            self.play_playlist(ui.ctx(), sel, Some(ti));
+                                        }
+                                        Err(e) => self.toast(ui.ctx(), e),
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                        }
                         if t.path.is_none() && ui.button("Play Spotify preview").clicked() {
                             self.preview(sel, ti);
                             ui.close_menu();
@@ -1229,7 +1253,11 @@ impl App {
             } else if self.fetcher.failure(&t.key).is_some() {
                 "Unavailable · press play to retry".to_string()
             } else if let Some(source) = self.audio_source {
-                format!("{} · {source}", t.artist_line())
+                if self.alternates.contains_key(&t.key) {
+                    format!("Alternate · {source} · {}", t.artist_line())
+                } else {
+                    format!("{} · {source}", t.artist_line())
+                }
             } else {
                 t.artist_line()
             };

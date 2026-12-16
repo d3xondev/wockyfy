@@ -48,11 +48,26 @@ keeps playing. Turn shuffle off to continue in playlist order.
 could not prepare full audio. Hover over the row to see why. Click the song to
 retry it, or use **Retry** in the sidebar for the whole library. If YouTube
 asks for sign-in, background searches pause there for 15 minutes while WOCKYFY
-looks for SoundCloud matches. **Retry** also clears that pause.
+looks for SoundCloud matches. A shared VPN address can trigger this check.
+After a connection change, press **Retry** to clear the pause. WOCKYFY uses
+your system connection and never changes VPN settings.
 
 Right-click a song and choose **Play Spotify preview** to hear a short sample
 when Spotify offers one. The preview plays once and stays separate from cached
 full songs. **Open in Spotify** opens the original track in your browser.
+
+If you have the missing recording, run
+`wockyfy match "<Spotify track link>" "<audio file or track URL>"`.
+The second argument can be a local audio file, a public SoundCloud track or
+a Bandcamp track. WOCKYFY checks the duration and compares the recording
+with a public Spotify sample. This requires an available sample. The source
+file and Spotify playlist stay unchanged.
+
+For a shorter local mix, run
+`wockyfy match --offer-edit "<Spotify track link>" "<audio file>"`.
+Right-click the song and select **Use short edit** to start using it. Until
+then, WOCKYFY keeps looking for the full recording. Selected edits are
+labelled **Alternate** and show their actual playing time.
 
 ## Build and run
 
@@ -75,9 +90,10 @@ CLI helpers:
   come from `open.spotify.com/oembed`. Local folders are read with lofty.
   The library is saved as JSON in `dirs::data_dir()/wockyfy/library.json`.
 - `fetch.rs` checks duration before saving full audio as
-  `dirs::cache_dir()/wockyfy/audio/<spotify track id>.m4a`. SoundCloud
-  candidates must match the artist, title and duration. The player shows
-  the audio source beside the artist.
+  `dirs::cache_dir()/wockyfy/audio/<spotify track id>.m4a`. It ranks
+  multiple results by artist, title and duration. When credits differ,
+  `fingerprint.rs` checks the audio against a Spotify sample before caching.
+  The player shows the audio source beside the artist.
 - `covers.rs` loads covers off the UI thread and makes the blurred backdrop and
   the accent colour.
 - `viz.rs` copies the playing samples (Tap) into a ring buffer, then runs an
@@ -102,7 +118,7 @@ What the port changed:
   fonts that ship with Windows is checked glyph by glyph (`ttf-parser`), including
   faces inside `.ttc` collections (stored as `path|index`).
 - `main.rs`: the exe is a GUI app (`windows_subsystem = "windows"`), so no
-  console opens with it. The CLI helpers (`import`, `cache`, `probe`) attach to
+  console opens with it. The CLI helpers (`import`, `match`, `cache`, `probe`) attach to
   the terminal they're started from. In PowerShell, pipe them to keep the prompt
   waiting for them: `.\wockyfy.exe cache | Out-Host`.
 - `library.rs` `local_folder()`: the import box and `wockyfy import` accept Windows
