@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
 rustfft = "6"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 # Windows: check which system font has a glyph (there is no fontconfig).
 # Already in the tree through egui's font stack.

@@ -224,15 +224,35 @@ pub fn import_spotify(link: &str) -> Result<Playlist, String> {
     parse_embed(&kind, &id, link, &html)
 }
 
-fn parse_embed(kind: &str, id: &str, link: &str, html: &str) -> Result<Playlist, String> {
+fn embed_entity(html: &str) -> Result<serde_json::Value, String> {
     let marker = html.find("id=\"__NEXT_DATA__\"").ok_or("Couldn't read that Spotify link. Is it public?")?;
     let s = marker + html[marker..].find('>').ok_or("Unexpected page from Spotify")? + 1;
     let e = html[s..].find("</script>").ok_or("Unexpected page from Spotify")? + s;
-    let root: serde_json::Value = serde_json::from_str(&html[s..e]).map_err(|e| e.to_string())?;
-    let ent = &root["props"]["pageProps"]["state"]["data"]["entity"];
+    let mut root: serde_json::Value = serde_json::from_str(&html[s..e]).map_err(|e| e.to_string())?;
+    let ent = root.pointer_mut("/props/pageProps/state/data/entity").map(serde_json::Value::take).unwrap_or_default();
     if ent.is_null() {
         return Err("Couldn't read that Spotify link. Is it public?".into());
     }
+    Ok(ent)
+}
+
+/// An explicitly requested preview stays in memory, separate from full tracks.
+pub fn spotify_preview(id: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let html = http_get(&format!("https://open.spotify.com/embed/track/{id}"))?;
+    let entity = embed_entity(&html)?;
+    let url = entity["audioPreview"]["url"].as_str()
+        .filter(|url| url.starts_with("https://p.scdn.co/mp3-preview/"))
+        .ok_or("Spotify has no preview for this track")?;
+    let response = ureq::get(url).timeout(std::time::Duration::from_secs(15))
+        .call().map_err(|_| "Spotify preview unavailable")?;
+    let mut bytes = vec![];
+    response.into_reader().take(2 * 1024 * 1024).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn parse_embed(kind: &str, id: &str, link: &str, html: &str) -> Result<Playlist, String> {
+    let ent = embed_entity(html)?;
     let name = ent["name"].as_str().or(ent["title"].as_str());
     let owner = ent["subtitle"].as_str().unwrap_or("").replace('\u{a0}', " ");
     let cover = best_image(&ent["coverArt"]);

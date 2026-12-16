@@ -230,7 +230,7 @@ fn cli(args: &[String]) -> bool {
                         let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         match r {
                             Ok(()) => println!("[{n}/{total}] {} - {}", t.artist_line(), t.title),
-                            Err(e) => println!("[{n}/{total}] FAILED {e}"),
+                            Err(e) => println!("[{n}/{total}] FAILED {} - {} · {e}", t.artist_line(), t.title),
                         }
                     });
                 }

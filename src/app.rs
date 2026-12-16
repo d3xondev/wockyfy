@@ -4,7 +4,7 @@ use crate::library::{import_local, import_spotify, Kind, Library, Playlist, Trac
 use crate::queue::Queue;
 use crate::ui::{self, *};
 use egui::*;
-use rodio::{Decoder, OutputStream, Sink};
+use rodio::{Decoder, OutputStream, Sink, Source};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -25,6 +25,8 @@ fn library_text(lib: &Library) -> String {
 
 // ------------------------------------------------------------------ audio --
 
+const PREVIEW: &str = "Spotify preview";
+
 struct Audio {
     stream: OutputStream,
     sink: Option<Sink>,
@@ -44,11 +46,14 @@ impl Audio {
         let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
         // try_from(File) gives the decoder the length + seekability m4a needs
         let dec = Decoder::try_from(f).map_err(|e| format!("can't decode: {e}"))?;
+        self.play_source(dec, vol);
+        Ok(())
+    }
+    fn play_source(&mut self, dec: impl Source + Send + 'static, vol: f32) {
         let sink = Sink::connect_new(self.stream.mixer());
         sink.set_volume(vol * vol);
         sink.append(crate::viz::Tap::new(dec, self.ring.clone()));
         self.sink = Some(sink);
-        Ok(())
     }
     fn stop(&mut self) {
         if let Some(s) = self.sink.take() {
@@ -90,6 +95,8 @@ pub struct App {
     playlist_dialog: Option<PlaylistDialog>,
     queue: Queue,
     now: Option<Track>,
+    audio_source: Option<&'static str>,
+    preview_rx: Option<Receiver<Result<Vec<u8>, String>>>,
     state: PState,
     repeat: Repeat,
     fetcher: Fetcher,
@@ -129,6 +136,8 @@ impl App {
             playlist_dialog: None,
             queue: Queue::new(seed),
             now: None,
+            audio_source: None,
+            preview_rx: None,
             state: PState::Idle,
             repeat: Repeat::Off,
             fetcher,
@@ -188,6 +197,8 @@ impl App {
     fn stop_queue(&mut self) {
         self.queue.start(0, 0, None);
         self.now = None;
+        self.audio_source = None;
+        self.preview_rx = None;
         self.state = PState::Idle;
         if let Some(a) = &mut self.audio {
             a.stop();
@@ -242,6 +253,8 @@ impl App {
         let Some((pl, ti)) = self.queue.current() else { return };
         let t = self.lib.playlists[pl].tracks[ti].clone();
         self.now = Some(t.clone());
+        self.audio_source = None;
+        self.preview_rx = None;
         self.prefetch();
         let path: Option<PathBuf> = match &t.path {
             Some(p) => Some(p.clone()),
@@ -260,9 +273,29 @@ impl App {
         }
     }
 
+    fn preview(&mut self, pl: usize, i: usize) {
+        let t = self.lib.playlists[pl].tracks[i].clone();
+        self.queue.start(pl, self.lib.playlists[pl].tracks.len(), Some(i));
+        if let Some(a) = &mut self.audio {
+            a.stop();
+        }
+        let key = t.key.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::library::spotify_preview(&key));
+        });
+        self.preview_rx = Some(rx);
+        self.now = Some(t);
+        self.audio_source = Some(PREVIEW);
+        self.state = PState::Loading;
+    }
+
     fn prefetch(&self) {
         for i in self.queue.upcoming().take(2) {
-            self.fetcher.request(&self.lib.playlists[self.queue.playlist].tracks[i], true);
+            let t = &self.lib.playlists[self.queue.playlist].tracks[i];
+            if self.fetcher.failure(&t.key).is_none() {
+                self.fetcher.request(t, true);
+            }
         }
     }
 
@@ -278,7 +311,10 @@ impl App {
             None => Err("No audio output found".into()),
         };
         match res {
-            Ok(()) => self.state = PState::Playing,
+            Ok(()) => {
+                self.audio_source = self.now.as_ref().filter(|t| t.path.is_none()).map(|t| crate::fetch::source(&t.key));
+                self.state = PState::Playing;
+            }
             Err(e) => {
                 self.state = PState::Idle;
                 self.toast(ctx, e);
@@ -296,13 +332,23 @@ impl App {
             self.seek(0.0);
             return;
         }
-        if self.queue.advance(dir, !auto || self.repeat != Repeat::Off) {
-            self.load_current(ctx);
-        } else {
-            self.state = PState::Idle;
-            if let Some(a) = &mut self.audio {
-                a.stop();
+        // Manual selection can retry a failed track. During autoplay, move
+        // past known failures without retrying an entire unavailable playlist.
+        let wrap = !auto || self.repeat == Repeat::All;
+        for _ in 0..self.lib.playlists[self.queue.playlist].tracks.len() {
+            if !self.queue.advance(dir, wrap) {
+                break;
             }
+            let Some((pl, i)) = self.queue.current() else { break };
+            let t = &self.lib.playlists[pl].tracks[i];
+            if !auto || self.fetcher.failure(&t.key).is_none() || is_cached(&t.key) {
+                self.load_current(ctx);
+                return;
+            }
+        }
+        self.state = PState::Idle;
+        if let Some(a) = &mut self.audio {
+            a.stop();
         }
     }
 
@@ -428,19 +474,45 @@ impl App {
 
         match self.state {
             PState::Loading => {
-                if let Some(t) = self.cur_track().cloned() {
+                if let Some(rx) = &self.preview_rx {
+                    if let Ok(result) = rx.try_recv() {
+                        self.preview_rx = None;
+                        let decoded = result.and_then(|bytes| Decoder::try_from(std::io::Cursor::new(bytes))
+                            .map_err(|_| "Could not decode Spotify preview".to_owned()));
+                        match (decoded, &mut self.audio) {
+                            (Ok(dec), Some(audio)) => {
+                                if let Some(t) = &mut self.now {
+                                    t.duration_ms = dec.total_duration().map(|d| d.as_millis() as u64).unwrap_or(30_000);
+                                }
+                                audio.play_source(dec, self.lib.volume);
+                                self.state = PState::Playing;
+                            }
+                            (result, _) => {
+                                self.state = PState::Idle;
+                                self.audio_source = None;
+                                self.toast(ctx, result.err().unwrap_or_else(|| "No audio output found".into()));
+                            }
+                        }
+                    }
+                } else if let Some(t) = self.cur_track().cloned() {
                     if is_cached(&t.key) {
                         self.start_file(ctx, &audio_path(&t.key));
-                    } else if self.fetcher.has_failed(&t.key) {
-                        self.toast(ctx, format!("Couldn't get \"{}\", skipping", t.title));
-                        self.step(ctx, 1, true);
+                    } else if let Some(reason) = self.fetcher.failure(&t.key) {
+                        self.toast(ctx, format!("{} · {reason}", t.title));
+                        if self.repeat == Repeat::One {
+                            self.state = PState::Idle;
+                        } else {
+                            self.step(ctx, 1, true);
+                        }
                     }
                 }
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
             PState::Playing => {
                 let empty = self.audio.as_ref().and_then(|a| a.sink.as_ref()).map(|s| s.empty()).unwrap_or(true);
-                if empty {
+                if empty && self.audio_source == Some(PREVIEW) {
+                    self.state = PState::Idle;
+                } else if empty {
                     self.step(ctx, 1, true);
                 }
                 ctx.request_repaint_after(Duration::from_millis(33));
@@ -794,7 +866,9 @@ impl App {
         // import box at the bottom
         let imp = Rect::from_min_max(pos2(inner.min.x, inner.max.y - 40.0), inner.max);
         let pending = self.fetcher.pending();
-        let list_bottom = if pending > 0 { imp.min.y - 34.0 } else { imp.min.y - 10.0 };
+        let failed = self.fetcher.failed_count();
+        let list_bottom = imp.min.y - 10.0 - if pending > 0 { 26.0 } else { 0.0 }
+            - if failed > 0 { 34.0 } else { 0.0 };
         let list = Rect::from_min_max(pos2(inner.min.x, inner.min.y + 34.0), pos2(inner.max.x, list_bottom));
 
         let accent = self.accent();
@@ -860,10 +934,22 @@ impl App {
             });
         });
 
+        if failed > 0 {
+            let row = Rect::from_min_size(pos2(imp.min.x, imp.min.y - 36.0), vec2(imp.width(), 26.0));
+            let color = Color32::from_rgb(255, 202, 153);
+            ui::text(ui, pos2(row.min.x + 5.0, row.center().y), Align2::LEFT_CENTER,
+                &format!("{failed} unavailable"), semibold(12.5), color, 150.0);
+            let retry = Rect::from_min_size(pos2(row.max.x - 78.0, row.min.y), vec2(78.0, row.height()));
+            let button = Button::new(RichText::new("Retry").font(semibold(13.0)).color(color))
+                .fill(white(18)).corner_radius(13);
+            if ui.put(retry, button).on_hover_text("Retry unavailable songs across your library").clicked() {
+                self.fetcher.retry(&self.lib);
+            }
+        }
         if pending > 0 {
-            let y = imp.min.y - 18.0;
+            let y = imp.min.y - 20.0 - if failed > 0 { 34.0 } else { 0.0 };
             spinner(ui.painter(), pos2(inner.min.x + 12.0, y), 5.0, ctx.input(|i| i.time), white(150));
-            ui::text(ui, pos2(inner.min.x + 26.0, y), Align2::LEFT_CENTER, &format!("Getting songs ready · {pending} left"), regular(12.0), white(140), inner.width() - 30.0);
+            ui::text(ui, pos2(inner.min.x + 26.0, y), Align2::LEFT_CENTER, &format!("Finding audio · {pending} left"), regular(12.0), white(140), inner.width() - 30.0);
         }
 
         // import field
@@ -1027,7 +1113,12 @@ impl App {
                     let (xi, xt, xd) = cols(row.min.x, row.max.x);
                     let cy = row.center().y;
                     let busy = t.path.is_none() && self.fetcher.is_active(&t.key);
-                    if is_cur && !(loading && busy) {
+                    let failure = self.fetcher.failure(&t.key);
+                    if let Some(reason) = failure.as_ref().filter(|_| !(is_cur && self.audio_source == Some(PREVIEW))) {
+                        let color = Color32::from_rgb(255, 202, 153);
+                        ui::text(ui, pos2(xi + 8.0, cy), Align2::CENTER_CENTER, "!", semibold(18.0), color, 30.0);
+                        resp.clone().on_hover_text(format!("{reason} Click to retry."));
+                    } else if is_cur && !(loading && busy) {
                         eq_bars(ui.painter(), pos2(xi + 8.0, cy), time, accent, live);
                     } else if busy && (is_cur || h > 0.5) {
                         spinner(ui.painter(), pos2(xi + 8.0, cy), 6.0, time, white(170));
@@ -1065,6 +1156,14 @@ impl App {
                         clicked = Some(ti);
                     }
                     resp.context_menu(|ui| {
+                        if t.path.is_none() && ui.button("Play Spotify preview").clicked() {
+                            self.preview(sel, ti);
+                            ui.close_menu();
+                        }
+                        if t.path.is_none() && ui.button("Open in Spotify").clicked() {
+                            ui.ctx().open_url(OpenUrl::new_tab(format!("https://open.spotify.com/track/{}", t.key)));
+                            ui.close_menu();
+                        }
                         if ui.button("Add to playlist").clicked() {
                             self.playlist_dialog = Some(PlaylistDialog { song: Some(t.clone()), ..Default::default() });
                             ui.close_menu();
@@ -1123,7 +1222,17 @@ impl App {
             if icon_button(ui, hc, 28.0, Icon::Heart(liked), if liked { accent } else { white(80) }, "plike").clicked() {
                 self.toggle_like(t);
             }
-            let sub = if self.state == PState::Loading { "Getting song ready…".to_string() } else { t.artist_line() };
+            let sub = if self.audio_source == Some(PREVIEW) {
+                "Spotify preview".to_string()
+            } else if self.state == PState::Loading {
+                "Finding full audio…".to_string()
+            } else if self.fetcher.failure(&t.key).is_some() {
+                "Unavailable · press play to retry".to_string()
+            } else if let Some(source) = self.audio_source {
+                format!("{} · {source}", t.artist_line())
+            } else {
+                t.artist_line()
+            };
             ui::text(ui, pos2(tx, cy + 10.0), Align2::LEFT_CENTER, &sub, regular(12.5), white(150), tw);
         } else {
             ui.painter().rect_filled(cr, 10, white(10));

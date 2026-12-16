@@ -22,8 +22,11 @@ No Spotify Premium required · No login required · No ads · Open source
 
 Download the latest build from [Releases](../../releases), or build it yourself (see below).
 
-Spotify songs are played through [yt-dlp](https://github.com/yt-dlp/yt-dlp)
-(plus ffmpeg), so install both and keep yt-dlp up to date. Local folders work without them.
+Spotify links supply the song list, artists and artwork. For full audio, WOCKYFY
+searches YouTube and, if needed, SoundCloud using [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+and ffmpeg. Install both and keep yt-dlp up to date. Local folders work without them.
+No account, browser cookies or Premium subscription is required. A matching
+full recording may be unavailable, and a match can differ from the Spotify version.
 
 ## Using your library
 
@@ -38,6 +41,18 @@ the original file or cached song, so keep local files in place.
 
 Either shuffle button changes the active queue immediately. The current song
 keeps playing. Turn shuffle off to continue in playlist order.
+
+## When a song is unavailable
+
+**Finding audio** counts pending searches. An **!** beside a song means WOCKYFY
+could not prepare full audio. Hover over the row to see why. Click the song to
+retry it, or use **Retry** in the sidebar for the whole library. If YouTube
+asks for sign-in, background searches pause there for 15 minutes while WOCKYFY
+looks for SoundCloud matches. **Retry** also clears that pause.
+
+Right-click a song and choose **Play Spotify preview** to hear a short sample
+when Spotify offers one. The preview plays once and stays separate from cached
+full songs. **Open in Spotify** opens the original track in your browser.
 
 ## Build and run
 
@@ -59,9 +74,10 @@ CLI helpers:
   (`open.spotify.com/embed/<type>/<id>`, JSON in `__NEXT_DATA__`). Track covers
   come from `open.spotify.com/oembed`. Local folders are read with lofty.
   The library is saved as JSON in `dirs::data_dir()/wockyfy/library.json`.
-- `fetch.rs`: Spotify only streams full songs to Premium accounts, so each song
-  is looked up on YouTube Music by artist + title with yt-dlp and cached as m4a
-  in `dirs::cache_dir()/wockyfy/audio/<spotify track id>.m4a`.
+- `fetch.rs` checks duration before saving full audio as
+  `dirs::cache_dir()/wockyfy/audio/<spotify track id>.m4a`. SoundCloud
+  candidates must match the artist, title and duration. The player shows
+  the audio source beside the artist.
 - `covers.rs` loads covers off the UI thread and makes the blurred backdrop and
   the accent colour.
 - `viz.rs` copies the playing samples (Tap) into a ring buffer, then runs an
