@@ -205,9 +205,13 @@ pub fn parse_spotify_link(link: &str) -> Option<(String, String)> {
 }
 
 fn best_image(v: &serde_json::Value) -> Option<String> {
-    let srcs = v.get("sources")?.as_array()?;
+    // Albums expose coverArt.sources, individual tracks use visualIdentity.image.
+    let srcs = v.get("sources").unwrap_or(v).as_array()?;
     srcs.iter()
-        .filter_map(|s| Some((s.get("width").and_then(|w| w.as_u64()).unwrap_or(0), s.get("url")?.as_str()?)))
+        .filter_map(|s| {
+            let width = s.get("width").or_else(|| s.get("maxWidth")).and_then(|w| w.as_u64()).unwrap_or(0);
+            Some((width, s.get("url")?.as_str()?))
+        })
         .filter(|(w, _)| *w == 0 || *w <= 640)
         .max_by_key(|(w, _)| *w)
         .map(|(_, u)| u.to_string())
@@ -481,6 +485,19 @@ mod tests {
         for bad in ["spotify:track:", "https://example.com/track/abc", "spotify:track:bad/path", "spotify:artist:abc"] {
             assert_eq!(parse_spotify_link(bad), None);
         }
+    }
+
+    #[test]
+    fn single_track_uses_largest_visual_identity_image() {
+        let single = embed("track", "one", serde_json::json!({
+            "name": "First",
+            "visualIdentity": {"image": [
+                {"maxWidth": 300, "url": "medium"},
+                {"maxWidth": 640, "url": "large"},
+                {"maxWidth": 64, "url": "small"}
+            ]}
+        })).unwrap();
+        assert_eq!(single.tracks[0].cover.as_deref(), Some("large"));
     }
 
     #[test]
